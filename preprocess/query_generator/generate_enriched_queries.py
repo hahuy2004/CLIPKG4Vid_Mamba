@@ -8,7 +8,7 @@ Usage for MSRVTT:
         --data_path data/MSRVTT/MSRVTT_JSFUSION_test.csv \
         --output_csv data/MSRVTT/MSRVTT_JSFUSION_test_enriched.csv \
         --output_reference data/MSRVTT/MSRVTT_eval_enriched_reference_data.json \
-        --output_json data/MSRVTT/MSRVTT_standard.json \
+        --output_json data/MSRVTT/MSRVTT_query_augmentation.json \
         --api_key "your-openai-api-key" \
         --n_variations 10
 
@@ -176,7 +176,7 @@ def save_reference_json(enriched_data, output_json_path):
 # --- THÊM HÀM LƯU CHUẨN HOÁ MỚI CHO OUTPUT JSON ---
 def save_standard_json(enriched_data, datatype, original_data, output_json_path):
     """
-    Format output:
+    Format output for all datasets:
     {
       "video_id_1": {
         "cap_1": {
@@ -185,6 +185,9 @@ def save_standard_json(enriched_data, datatype, original_data, output_json_path)
         }
       }
     }
+
+    Caption IDs are numbered cap_1, cap_2, ... within each video in input
+    order. Original captions and augmentation order are preserved.
     """
     print(f"Saving standardized JSON to: {output_json_path}")
     unified_data = {}
@@ -199,15 +202,17 @@ def save_standard_json(enriched_data, datatype, original_data, output_json_path)
         if datatype == "msrvtt" and original_data is not None:
             # Đối với MSRVTT, key là 'ret0', 'ret1'..., cần lấy lại video_id
             video_id = original_data[key]['video_id']
-            cap_id = key # Lưu ID caption (ví dụ: ret0, ret1) thay vì cap_1 để giữ unique
         else:
             # Đối với MSVD và DiDeMo, key chính là video_id, 
             # mỗi video đang được lấy caption đầu tiên
             video_id = key
-            cap_id = "cap_1"
             
         if video_id not in unified_data:
             unified_data[video_id] = {}
+
+        # Dùng cùng định dạng cap_1, cap_2, ... cho mọi dataset.
+        # Không ghi đè nếu nhiều queries MSRVTT cùng thuộc một video.
+        cap_id = f"cap_{len(unified_data[video_id]) + 1}"
             
         unified_data[video_id][cap_id] = {
             "original": original_cap,
@@ -245,7 +250,7 @@ def main():
     
     # --- THÊM THAM SỐ OUTPUT CHUẨN HOÁ CHO CẢ 3 DATASET ---
     parser.add_argument("--output_json", type=str, default=None,
-                       help="Output standardized JSON path (Applicable for all datasets)")
+                       help="Output JSON path: video_id -> cap_1, cap_2, ... -> original/augment (all datasets)")
     # ------------------------------------------------------
 
     parser.add_argument("--api_key", type=str, default=DEFAULT_API_KEY, help="OpenAI API key")
