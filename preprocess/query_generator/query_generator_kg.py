@@ -181,6 +181,10 @@ def generate_enriched_queries(
         "gồm network/SDK retries, không gồm KG, sleep, parse, load client hay ghi file.",
         pricing=pricing,
     )
+    llm_timing.notes.append(
+        "short_budget_excluded: GPT sinh thiếu, đã padding bằng original cho đủ N; "
+        "vẫn ghi thời gian/chi phí nhưng không tính vào trung bình sinh đủ N câu mới."
+    )
     kg_timing = TimingReport(
         "KG context lookup/filter",
         "Tra triplets đã trích xuất và lọc context; KHÔNG đo entity matching/KG extraction.",
@@ -292,7 +296,9 @@ def generate_enriched_queries(
                 raise ValueError(f"Invalid cached variants for {query_id}.")
             llm_timing.add(
                 label, status="cached_not_measured",
-                cost=zero_cost(len(values) - 1, "cached_no_new_charge"),
+                cost=zero_cost(
+                    previous.get("generated_count", len(values) - 1), "cached_no_new_charge",
+                ),
             )
         plans[query_id] = (record, reuse)
     with_context = sum(bool(record["selected_triplets"]) for record, _ in plans.values())
@@ -366,16 +372,35 @@ def generate_enriched_queries(
                 )
                 cost_data = request_cost(response, record["prompt"], partial_variants, pricing)
                 record["api_cost"] = cost_data
-                variants = parse_variations(response.output_text, caption, n_variations)
+                shortage = n_variations - len(partial_variants)
+                if shortage:
+                    print(
+                        f"Warning: Only got {len(partial_variants)} unique variations for "
+                        f"{query_id}, padding {shortage} with original",
+                        flush=True,
+                    )
+                variants = partial_variants + [caption] * shortage
                 enriched_data[query_id] = [caption] + variants
-                record.update(status="ok", source="gpt")
-                timing_row = llm_timing.add(label, api_seconds, cost=cost_data)
+                record.update(
+                    status="ok", source="gpt", generated_count=len(partial_variants),
+                    padding_count=shortage,
+                )
+                timing_row = llm_timing.add(
+                    label, api_seconds,
+                    status="short_budget_excluded" if shortage else "ok",
+                    cost=cost_data,
+                )
                 if sleep_time:
                     time.sleep(sleep_time)
             metadata["queries"][query_id] = record
             processed += 1
             if processed % 10 == 0:
                 checkpoint()
+                completed = sum(key in enriched_data for key in input_captions)
+                print(
+                    f"\n✅ Progress: {completed}/{len(input_captions)} completed, saved checkpoint",
+                    flush=True,
+                )
         except Exception as error:
             if api_attempted and api_seconds is None:
                 api_seconds = time.perf_counter() - start
