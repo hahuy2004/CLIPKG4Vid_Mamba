@@ -21,7 +21,14 @@ import json
 import argparse
 import os
 import random
+import subprocess
+import sys
 from tqdm import tqdm
+from pathlib import Path
+try:
+    from .timing_utils import TimingReport, measure, query_label, run_quiet_cli
+except ImportError:
+    from timing_utils import TimingReport, measure, query_label, run_quiet_cli
 
 
 def load_clip_model():
@@ -34,7 +41,12 @@ def load_clip_model():
         return model, device
     except ImportError:
         print("CLIP not found. Installing...")
-        os.system("pip install git+https://github.com/openai/CLIP.git")
+        installation = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "git+https://github.com/openai/CLIP.git"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        print(installation.stdout)
+        installation.check_returncode()
         import clip
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model, preprocess = clip.load("ViT-B/32", device=device)
@@ -206,8 +218,13 @@ def main():
     
     # Random seed
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility (default: 42)")
+    parser.add_argument("--timing_log", default=None, help="Per-query selection latency TXT.")
+    parser.add_argument("--timing_warmup", type=int, default=1,
+                        help="Untimed CLIP warmup passes; default 1.")
     
     args = parser.parse_args()
+    if args.k < 1 or args.timing_warmup < 0:
+        parser.error("k must be positive and timing_warmup nonnegative.")
     
     # Set random seed if using random sampling
     if args.random:
@@ -265,6 +282,34 @@ def main():
     
     # Sort behavior config
     sort_results = not args.no_sort
+    report = TimingReport(
+        algo_name,
+        "Một original query: tokenization + CLIP encoding mọi candidate + "
+        "distance matrix + chọn k + sắp xếp; GPU synchronize trước/sau. "
+        "Không gồm load/download model, warmup, đọc/ghi JSON.",
+    )
+    report.notes += [
+        f"k={args.k}; threshold={args.threshold}; sort={sort_results}; device={device}; "
+        f"encoder=CLIP ViT-B/32; seed={args.seed}",
+        f"Warmup passes excluded: {args.timing_warmup if not args.random else 0}",
+    ]
+    if device is not None and str(device).startswith("cuda"):
+        report.notes.append(f"GPU: {torch.cuda.get_device_name(device)}")
+    timing_log = args.timing_log or args.output_path + ".fqs_timing.txt"
+    if Path(timing_log).resolve() in {
+            Path(args.input_path).resolve(), Path(args.output_path).resolve()}:
+        raise ValueError("Timing log must not overwrite input/output data.")
+    if not args.random:
+        warmup_item = next((
+            payload for captions in input_data.values() for payload in captions.values()
+            if len(payload["augment"]) >= args.k
+        ), None)
+        if warmup_item is not None:
+            for _ in range(args.timing_warmup):
+                apply_selection_to_json_item(
+                    warmup_item["original"], warmup_item["augment"], args.k,
+                    model, device, args.threshold, args.nqs, False, sort_results,
+                )
 
     # Xử lý từng video và từng caption
     for video_id, caps in tqdm(input_data.items(), desc="Processing videos"):
@@ -274,16 +319,21 @@ def main():
             augment_texts = cap_data["augment"]
             
             # Lựa chọn k câu augment (bao gồm truyền flag sort_results)
-            selected_augments = apply_selection_to_json_item(
-                original=original_text,
-                augment=augment_texts,
-                k=args.k,
-                model=model,
-                device=device,
-                threshold=args.threshold,
-                is_nqs=args.nqs,
-                is_random=args.random,
-                sort_results=sort_results
+            with measure(device) as watch:
+                selected_augments = apply_selection_to_json_item(
+                    original=original_text,
+                    augment=augment_texts,
+                    k=args.k,
+                    model=model,
+                    device=device,
+                    threshold=args.threshold,
+                    is_nqs=args.nqs,
+                    is_random=args.random,
+                    sort_results=sort_results
+                )
+            report.add(
+                query_label(video_id, cap_key), watch.seconds,
+                status="ok" if len(selected_augments) == args.k else "short_budget_excluded",
             )
             
             output_data[video_id][cap_key] = {
@@ -292,6 +342,7 @@ def main():
             }
     
     print(f"\nSaving results...")
+    Path(args.output_path).parent.mkdir(parents=True, exist_ok=True)
     with open(args.output_path, 'w', encoding='utf-8') as f:
         json.dump(output_data, f, indent=2, ensure_ascii=False)
     
@@ -301,6 +352,7 @@ def main():
     print("=" * 70)
     print(f"Processed: {len(input_data)} videos")
     print(f"Output saved to: {args.output_path}")
+    return report.save(timing_log)
 
 if __name__ == "__main__":
-    main()
+    run_quiet_cli(main)

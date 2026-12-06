@@ -143,6 +143,11 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
                         help='Bật cờ này để xuất kết quả dự đoán ra file JSON')
     parser.add_argument('--save_jsons_path', type=str, default='eval_results.json',
                         help='Đường dẫn/tên file JSON lưu kết quả (tùy chọn)')
+    parser.add_argument('--timing_log', type=str, default=None,
+                        help='Opt-in per-original-query Retrieval & Fusion latency TXT; single-process eval only.')
+    parser.add_argument('--timing_warmup', type=int, default=3)
+    parser.add_argument('--timing_max_queries', type=int, default=None,
+                        help='Optional fixed-seed query sample; full gallery is retained.')
     
     args = parser.parse_args()
 
@@ -155,6 +160,10 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
             args.gradient_accumulation_steps))
     if not args.do_train and not args.do_eval:
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
+    if args.timing_log and (not args.do_eval or args.do_train):
+        raise ValueError("--timing_log requires evaluation only, not training.")
+    if args.timing_warmup < 0 or (args.timing_max_queries is not None and args.timing_max_queries < 1):
+        raise ValueError("Invalid timing warmup/query count.")
 
     args.batch_size = int(args.batch_size / args.gradient_accumulation_steps)
 
@@ -1340,6 +1349,10 @@ def main():
         logger.info("***** Running val *****")
         logger.info("  Num examples = %d", val_length)
 
+    if args.timing_log:
+        from retrieval_timing import eval_with_timing
+        return eval_with_timing(args, model, test_dataloader, device)
+
     ## ####################################
     # train and eval
     ## ####################################````````````
@@ -1441,4 +1454,5 @@ def main():
                     )
 
 if __name__ == "__main__":
-    main()
+    from preprocess.query_generator.timing_utils import run_quiet_cli
+    run_quiet_cli(main, only_with_timing_flag=True)

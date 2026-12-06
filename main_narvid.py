@@ -111,6 +111,16 @@ def get_args(description='NarVid on Retrieval Task'):
                         help="choice a similarity header.")
 
     parser.add_argument("--pretrained_clip_name", default="ViT-B/32", type=str, help="Choose a CLIP version")
+    # Shared dataloaders require these fields even for original-query evaluation.
+    parser.add_argument("--aug_json_path", default=None)
+    parser.add_argument("--fqs_k", type=int, default=2)
+    parser.add_argument("--aggregation_strategy", type=int, default=1, choices=[1, 2, 3, 4])
+    parser.add_argument("--timing_log", default=None,
+                        help="Opt-in per-original-query Retrieval & Fusion latency TXT.")
+    parser.add_argument("--timing_warmup", type=int, default=3)
+    parser.add_argument("--timing_max_queries", type=int, default=None)
+    parser.add_argument("--save_jsons", action="store_true", help="Save predictions in timing mode.")
+    parser.add_argument("--save_jsons_path", default="eval_results.json")
 
     args = parser.parse_args()
 
@@ -123,6 +133,12 @@ def get_args(description='NarVid on Retrieval Task'):
             args.gradient_accumulation_steps))
     if not args.do_train and not args.do_eval:
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
+    if args.timing_log and (not args.do_eval or args.do_train):
+        raise ValueError("--timing_log requires evaluation only, not training.")
+    if args.timing_warmup < 0 or (args.timing_max_queries is not None and args.timing_max_queries < 1):
+        raise ValueError("Invalid timing warmup/query count.")
+    if args.aug_json_path and not args.timing_log:
+        raise ValueError("NarVid augmented evaluation requires --timing_log.")
 
     args.batch_size = int(args.batch_size / args.gradient_accumulation_steps)
 
@@ -638,6 +654,10 @@ def main():
         logger.info("***** Running val *****")
         logger.info("  Num examples = %d", val_length)
 
+    if args.timing_log:
+        from retrieval_timing import eval_with_timing
+        return eval_with_timing(args, model, test_dataloader, device)
+
     ## ####################################
     # train and eval
     ## ####################################````````````
@@ -698,4 +718,5 @@ def main():
             eval_epoch(args, model, test_dataloader, device, n_gpu)
 
 if __name__ == "__main__":
-    main()
+    from preprocess.query_generator.timing_utils import run_quiet_cli
+    run_quiet_cli(main, only_with_timing_flag=True)
