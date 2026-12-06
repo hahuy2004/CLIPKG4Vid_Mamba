@@ -463,4 +463,4 @@ def main():
 
 
 if __name__ == "__main__":
-    run_quiet_cli(main)
+    run_quiet_cli(main, live_output=True)

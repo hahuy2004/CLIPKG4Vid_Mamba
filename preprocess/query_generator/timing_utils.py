@@ -107,8 +107,29 @@ def measure(device=None):
         watch.seconds = time.perf_counter() - start
 
 
-def run_quiet_cli(main, only_with_timing_flag=False):
-    """Keep progress in a sidecar; print latency totals and generation cost means."""
+class _TeeStream:
+    """Mirror Python output to the notebook and flush the sidecar immediately."""
+
+    def __init__(self, console, logfile):
+        self.console = console
+        self.logfile = logfile
+
+    def write(self, text):
+        self.console.write(text)
+        self.logfile.write(text)
+        self.flush()
+        return len(text)
+
+    def flush(self):
+        self.console.flush()
+        self.logfile.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
+def run_quiet_cli(main, only_with_timing_flag=False, live_output=False):
+    """Save progress, optionally mirror it live, and print the final summaries."""
     argv = sys.argv[1:]
     if any(flag in argv for flag in ("-h", "--help", "--dry_run")):
         return main()
@@ -129,12 +150,19 @@ def run_quiet_cli(main, only_with_timing_flag=False):
             break
     details = Path(str(hint or "timing") + ".console.log")
     details.parent.mkdir(parents=True, exist_ok=True)
+    console_stdout, console_stderr = sys.stdout, sys.stderr
     try:
         with details.open("w", encoding="utf-8") as stream:
-            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+            stdout = _TeeStream(console_stdout, stream) if live_output else stream
+            stderr = _TeeStream(console_stderr, stream) if live_output else stream
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                if live_output:
+                    print(f"Log tiến trình: {details}")
                 report_path = main()
+            if report_path is not None:
+                # Save the final numbers in the console log as well as the TXT.
+                with contextlib.redirect_stdout(_TeeStream(console_stdout, stream)):
+                    print_timing_summary(report_path)
     except BaseException:
         print(f"Chạy không hoàn tất; xem log chi tiết: {details}", file=sys.stderr)
         raise
-    if report_path is not None:
-        print_timing_summary(report_path)
