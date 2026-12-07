@@ -163,6 +163,46 @@ def fuse_and_rank(tv, tn, augmented, strategy, stats):
     return scores, np.argsort(-scores, kind="stable")
 
 
+def metrics_from_ranks(ranks):
+    ranks = np.asarray(ranks)
+    return {
+        "R1": float((ranks <= 1).mean() * 100),
+        "R5": float((ranks <= 5).mean() * 100),
+        "R10": float((ranks <= 10).mean() * 100),
+        "MdR": float(np.median(ranks)), "MnR": float(ranks.mean()),
+    }
+
+
+def video_to_text_metrics(score_rows, identities, indices, gallery_ids):
+    """Reverse fused scores, matching normal eval's caption-group max pooling.
+
+    A latency query subset is not a complete text retrieval candidate set:
+    do not label its reverse metrics as full-gallery Video-to-Text results.
+    For one-caption MSRVTT, this is simply ranking the transposed score matrix.
+    """
+    if len(indices) != len(identities) or set(indices) != set(range(len(identities))):
+        return None
+    scores = np.stack(score_rows)
+    groups = {video_id: [] for video_id in gallery_ids}
+    for position, index in enumerate(indices):
+        groups[identities[index]["video_id"]].append(position)
+    # Same multi-caption reduction as metrics.tensor_video_to_text_sim:
+    # each text candidate group gets the maximum score over its captions.
+    grouped = np.stack([scores[groups[vid]].max(axis=0) for vid in gallery_ids])
+    order = np.argsort(-grouped.T, axis=1, kind="stable")
+    ranks = [int(np.flatnonzero(order[index] == index)[0]) + 1
+             for index in range(len(gallery_ids))]
+    return metrics_from_ranks(ranks)
+
+
+def format_retrieval_metrics(metrics, prefix=""):
+    return (
+        f">>>  {prefix}R@1: {metrics['R1']:.1f} - {prefix}R@5: {metrics['R5']:.1f} "
+        f"- {prefix}R@10: {metrics['R10']:.1f} - {prefix}Median R: {metrics['MdR']:.1f} "
+        f"- {prefix}Mean R: {metrics['MnR']:.1f}"
+    )
+
+
 @torch.no_grad()
 def eval_with_timing(args, model, dataloader, device):
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
@@ -297,11 +337,13 @@ def eval_with_timing(args, model, dataloader, device):
         f"Fixed timing query CSV: {getattr(args, 'timing_queries_csv', None)}",
     ]
     results, predictions, ranks = [], {}, []
+    fused_score_rows = []
     logger.info("[start] fusion and ranking")
     for position, (index, (tv, tn)) in enumerate(zip(indices, raw_views)):
         identity = identities[index]
         with measure() as watch:
-            _, order = fuse_and_rank(tv, tn, augmented, args.aggregation_strategy, stats)
+            scores, order = fuse_and_rank(tv, tn, augmented, args.aggregation_strategy, stats)
+        fused_score_rows.append(scores)
         rank = int(np.flatnonzero(order == gallery_columns[identity["video_id"]])[0]) + 1
         seconds = encoding_matching[position] + watch.seconds
         report.add(query_label(identity["video_id"], identity["cap_id"]), seconds)
@@ -319,24 +361,38 @@ def eval_with_timing(args, model, dataloader, device):
         }
         if (position + 1) % progress_interval == 0 or position + 1 == len(indices):
             logger.info("Fusion/ranking: %d/%d original queries", position + 1, len(indices))
-    ranks = np.asarray(ranks)
-    metrics = {
-        "R1": float((ranks <= 1).mean() * 100),
-        "R5": float((ranks <= 5).mean() * 100),
-        "R10": float((ranks <= 10).mean() * 100),
-        "MdR": float(np.median(ranks)), "MnR": float(ranks.mean()),
-    }
+    logger.info("[start] compute_metrics (excluded from latency)")
+    metrics = metrics_from_ranks(ranks)
+    v2t_metrics = video_to_text_metrics(fused_score_rows, identities, indices, gallery_ids)
+    logger.info("[finish] compute_metrics")
     report.notes.append("Text-to-video metrics: " + json.dumps(metrics))
-    metric_line = (
-        ">>>  R@1: {:.1f} - R@5: {:.1f} - R@10: {:.1f} - Median R: {:.1f} - Mean R: {:.1f}"
-    ).format(metrics["R1"], metrics["R5"], metrics["R10"], metrics["MdR"], metrics["MnR"])
+    metric_line = format_retrieval_metrics(metrics)
     logger.info("Text-to-Video:")
     logger.info(metric_line)
     report.notes.append("Text-to-Video: " + metric_line)
+    if v2t_metrics is not None:
+        v2t_line = format_retrieval_metrics(v2t_metrics, prefix="V2T$")
+        logger.info("Video-to-Text:")
+        logger.info(v2t_line)
+        report.notes.append("Video-to-text metrics: " + json.dumps(v2t_metrics))
+        report.notes.append("Video-to-Text: " + v2t_line)
+        v2t_scope = (
+            "Full query set; reversed fused scores; max pooling over captions "
+            "within each video text group; stable gallery-order ties. "
+            "V2T metrics are outside the T2V query latency measurement."
+        )
+    else:
+        v2t_scope = (
+            "Not computed: only a subset of text queries was measured. "
+            "Run timing on all queries for this gallery CSV to report full Video-to-Text metrics."
+        )
+        logger.info("Video-to-Text: %s", v2t_scope)
+    report.notes.append("Video-to-Text scope: " + v2t_scope)
     report.save(args.timing_log)
     result_path = Path(str(args.timing_log) + ".results.json")
     result_path.write_text(json.dumps({
         "metrics": metrics, "gallery_ids": gallery_ids, "queries": results,
+        "metrics_v2t": v2t_metrics, "video_to_text_scope": v2t_scope,
         "normalization_stats": stats, "scope": report.scope,
         "timing_queries_csv": getattr(args, "timing_queries_csv", None),
     }, indent=2, ensure_ascii=False), encoding="utf-8")
