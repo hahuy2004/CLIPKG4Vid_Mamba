@@ -1,6 +1,7 @@
 """Shared per-original-query latency reports (seconds and milliseconds)."""
 
 import contextlib
+import logging
 import math
 import sys
 import time
@@ -116,13 +117,15 @@ class _TeeStream:
 
     def write(self, text):
         self.console.write(text)
-        self.logfile.write(text)
+        if not self.logfile.closed:
+            self.logfile.write(text)
         self.flush()
         return len(text)
 
     def flush(self):
         self.console.flush()
-        self.logfile.flush()
+        if not self.logfile.closed:
+            self.logfile.flush()
 
     def __getattr__(self, name):
         return getattr(self.console, name)
@@ -155,7 +158,28 @@ def run_quiet_cli(main, only_with_timing_flag=False, live_output=False):
         with details.open("w", encoding="utf-8") as stream:
             stdout = _TeeStream(console_stdout, stream) if live_output else stream
             stderr = _TeeStream(console_stderr, stream) if live_output else stream
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(contextlib.redirect_stdout(stdout))
+                stack.enter_context(contextlib.redirect_stderr(stderr))
+                if live_output:
+                    # Handlers configured before redirection retain the old
+                    # console stream. Mirror them too, without touching files.
+                    loggers = [logging.getLogger()] + [
+                        item for item in logging.Logger.manager.loggerDict.values()
+                        if isinstance(item, logging.Logger)
+                    ]
+                    seen = set()
+                    for logger in loggers:
+                        for handler in logger.handlers:
+                            if id(handler) in seen or not isinstance(handler, logging.StreamHandler):
+                                continue
+                            seen.add(id(handler))
+                            if isinstance(handler, logging.FileHandler):
+                                continue
+                            if handler.stream is console_stdout or handler.stream is console_stderr:
+                                target = stdout if handler.stream is console_stdout else stderr
+                                previous = handler.setStream(target)
+                                stack.callback(handler.setStream, previous)
                 if live_output:
                     print(f"Log tiến trình: {details}")
                 report_path = main()

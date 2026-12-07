@@ -148,6 +148,8 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
     parser.add_argument('--timing_warmup', type=int, default=3)
     parser.add_argument('--timing_max_queries', type=int, default=None,
                         help='Optional fixed-seed query sample; full gallery is retained.')
+    parser.add_argument('--timing_queries_csv', type=str, default=None,
+                        help='Fixed MSRVTT query CSV to measure against every --val_csv gallery.')
     
     args = parser.parse_args()
 
@@ -162,6 +164,9 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
     if args.timing_log and (not args.do_eval or args.do_train):
         raise ValueError("--timing_log requires evaluation only, not training.")
+    if args.timing_queries_csv and (
+            not args.timing_log or args.datatype != "msrvtt" or args.timing_max_queries is not None):
+        raise ValueError("--timing_queries_csv requires MSRVTT --timing_log, without --timing_max_queries.")
     if args.timing_warmup < 0 or (args.timing_max_queries is not None and args.timing_max_queries < 1):
         raise ValueError("Invalid timing warmup/query count.")
 
@@ -1455,4 +1460,4 @@ def main():
 
 if __name__ == "__main__":
     from preprocess.query_generator.timing_utils import run_quiet_cli
-    run_quiet_cli(main, only_with_timing_flag=True)
+    run_quiet_cli(main, only_with_timing_flag=True, live_output=True)

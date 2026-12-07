@@ -6,7 +6,9 @@ Per-query service latency is text encoding/matching + fusion/ranking, not a
 batch runtime divided by the batch size.
 """
 
+import csv
 import json
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,9 @@ import torch
 
 from preprocess.query_generator.aggregator import Aggregator
 from preprocess.query_generator.timing_utils import TimingReport, measure, query_label
+
+
+logger = logging.getLogger("logger")
 
 
 def query_identities(dataset):
@@ -42,6 +47,44 @@ def query_identities(dataset):
             "query_id": query_id, "original": original,
         })
     return identities
+
+
+def select_query_indices(identities, args):
+    """Fix measured queries independently of gallery size, preserving CSV order."""
+    query_csv = getattr(args, "timing_queries_csv", None)
+    limit = getattr(args, "timing_max_queries", None)
+    if query_csv:
+        if limit is not None:
+            raise ValueError("Use --timing_queries_csv or --timing_max_queries, not both.")
+        with open(query_csv, encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not {"key", "video_id", "sentence"}.issubset(reader.fieldnames or []):
+                raise ValueError("Timing query CSV needs key, video_id and sentence columns.")
+            requested = list(reader)
+        if not requested:
+            raise ValueError("Timing query CSV is empty.")
+        lookup = {item["query_id"]: index for index, item in enumerate(identities)}
+        if len(lookup) != len(identities):
+            raise ValueError("Gallery CSV query keys must be unique for fixed-query timing.")
+        indices, seen = [], set()
+        for row in requested:
+            key = row.get("key")
+            if key in seen:
+                raise ValueError(f"Duplicate key in timing query CSV: {key}")
+            if key not in lookup:
+                raise ValueError(f"Timing query {key!r} is missing from the gallery CSV.")
+            index = lookup[key]
+            identity = identities[index]
+            if row.get("video_id") != identity["video_id"] or row.get("sentence") != identity["original"]:
+                raise ValueError(f"Timing query identity/caption differs from gallery CSV: {key}")
+            seen.add(key)
+            indices.append(index)
+        return indices
+    indices = list(range(len(identities)))
+    if limit is not None and limit < len(indices):
+        rng = np.random.default_rng(args.seed)
+        indices = sorted(rng.choice(len(indices), limit, replace=False).tolist())
+    return indices
 
 
 def aggregate_views(tv, tn, augmented, strategy):
@@ -129,7 +172,7 @@ def eval_with_timing(args, model, dataloader, device):
     paths = {
         Path(value).resolve() for name in (
             "load_path", "init_model", "val_csv", "train_csv", "data_path",
-            "narration_path", "aug_json_path",
+            "narration_path", "aug_json_path", "timing_queries_csv",
         ) if (value := getattr(args, name, None))
     }
     outputs = {Path(args.timing_log).resolve(),
@@ -148,19 +191,20 @@ def eval_with_timing(args, model, dataloader, device):
         raise ValueError("Invalid query budget.")
     gallery_ids = list(dict.fromkeys(item["video_id"] for item in identities))
     gallery_columns = {vid: index for index, vid in enumerate(gallery_ids)}
-    limit = getattr(args, "timing_max_queries", None)
-    indices = list(range(len(identities)))
-    if limit is not None and limit < len(indices):
-        rng = np.random.default_rng(args.seed)
-        indices = sorted(rng.choice(len(indices), limit, replace=False).tolist())
+    indices = select_query_indices(identities, args)
     if augmented:
         validate_augmentations(dataloader.dataset, identities, indices, args.fqs_k)
     wanted = set(indices)
+    logger.info("***** Running %s evaluation with per-query timing *****",
+                "Enriched" if augmented else "Baseline")
+    logger.info("Gallery videos: %d; measured original queries: %d; variants per query: %d",
+                len(gallery_ids), len(indices), variants)
+    logger.info("[start] extract gallery features (excluded from latency)")
     query_tokens, gallery_batches, seen = {}, [], set()
     row_offset = 0
     # Untimed setup: dataloader I/O and gallery encoders. Actual project loaders
     # are re-tokenized inside each query timer below, not divided from a batch.
-    for batch in dataloader:
+    for batch_index, batch in enumerate(dataloader):
         ids, mask, segments, video, video_mask, narration, word_mask, nar_mask = batch
         new_rows = []
         for local in range(ids.shape[0]):
@@ -186,8 +230,11 @@ def eval_with_timing(args, model, dataloader, device):
             nar = model.get_narration_output(n, nw, nm)
             gallery_batches.append((visual, nar, vm, nm))
         row_offset += ids.shape[0]
+        if (batch_index + 1) % 10 == 0 or row_offset == len(identities):
+            logger.info("Extracting features: %d/%d batches", batch_index + 1, len(dataloader))
     if row_offset != len(identities) or set(query_tokens) != wanted:
         raise ValueError("Latency evaluation requires a complete, ordered evaluation dataloader.")
+    logger.info("[finish] extract gallery features")
 
     online_tokenization = all(hasattr(dataloader.dataset, field) for field in
                               ("tokenizer", "SPECIAL_TOKEN", "max_words"))
@@ -207,16 +254,22 @@ def eval_with_timing(args, model, dataloader, device):
         return np.concatenate(tv_parts, axis=1), np.concatenate(tn_parts, axis=1)
 
     warmup = getattr(args, "timing_warmup", 3)
+    logger.info("Warmup: %d passes (excluded from latency)", warmup)
     for _ in range(warmup):
         tv, tn = retrieve(indices[0])
         a, b = aggregate_views(tv, tn, augmented, args.aggregation_strategy)
         np.argsort(-(a + b), kind="stable")
 
     raw_views, encoding_matching = [], []
-    for index in indices:
+    progress_interval = max(1, getattr(args, "n_display", 100))
+    logger.info("[start] measure query encoding and retrieval")
+    for position, index in enumerate(indices, 1):
         with measure(device) as watch:
             raw_views.append(retrieve(index))
         encoding_matching.append(watch.seconds)
+        if position % progress_interval == 0 or position == len(indices):
+            logger.info("Retrieval: %d/%d original queries", position, len(indices))
+    logger.info("[finish] query encoding and retrieval")
 
     # Existing evaluation uses a global z-score. Keep that mathematical
     # protocol, do NOT silently substitute row-wise normalization.
@@ -241,8 +294,10 @@ def eval_with_timing(args, model, dataloader, device):
         "Normalization statistics calibrated over the measured query set; "
         "tie policy: stable gallery order.",
         f"Online tokenization included: {online_tokenization}",
+        f"Fixed timing query CSV: {getattr(args, 'timing_queries_csv', None)}",
     ]
     results, predictions, ranks = [], {}, []
+    logger.info("[start] fusion and ranking")
     for position, (index, (tv, tn)) in enumerate(zip(indices, raw_views)):
         identity = identities[index]
         with measure() as watch:
@@ -262,6 +317,8 @@ def eval_with_timing(args, model, dataloader, device):
             "aggregator_answer" if augmented else "original_answer": top,
             "gt_rank": rank,
         }
+        if (position + 1) % progress_interval == 0 or position + 1 == len(indices):
+            logger.info("Fusion/ranking: %d/%d original queries", position + 1, len(indices))
     ranks = np.asarray(ranks)
     metrics = {
         "R1": float((ranks <= 1).mean() * 100),
@@ -270,11 +327,18 @@ def eval_with_timing(args, model, dataloader, device):
         "MdR": float(np.median(ranks)), "MnR": float(ranks.mean()),
     }
     report.notes.append("Text-to-video metrics: " + json.dumps(metrics))
+    metric_line = (
+        ">>>  R@1: {:.1f} - R@5: {:.1f} - R@10: {:.1f} - Median R: {:.1f} - Mean R: {:.1f}"
+    ).format(metrics["R1"], metrics["R5"], metrics["R10"], metrics["MdR"], metrics["MnR"])
+    logger.info("Text-to-Video:")
+    logger.info(metric_line)
+    report.notes.append("Text-to-Video: " + metric_line)
     report.save(args.timing_log)
     result_path = Path(str(args.timing_log) + ".results.json")
     result_path.write_text(json.dumps({
         "metrics": metrics, "gallery_ids": gallery_ids, "queries": results,
         "normalization_stats": stats, "scope": report.scope,
+        "timing_queries_csv": getattr(args, "timing_queries_csv", None),
     }, indent=2, ensure_ascii=False), encoding="utf-8")
     if args.save_jsons:
         path = Path(args.save_jsons_path)
@@ -282,4 +346,6 @@ def eval_with_timing(args, model, dataloader, device):
             path = Path(args.output_dir) / path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(predictions, indent=2, ensure_ascii=False), encoding="utf-8")
+    logger.info("Detailed per-query latency TXT: %s", args.timing_log)
+    logger.info("Retrieval metrics/results JSON: %s", result_path)
     return args.timing_log

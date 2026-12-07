@@ -119,6 +119,8 @@ def get_args(description='NarVid on Retrieval Task'):
                         help="Opt-in per-original-query Retrieval & Fusion latency TXT.")
     parser.add_argument("--timing_warmup", type=int, default=3)
     parser.add_argument("--timing_max_queries", type=int, default=None)
+    parser.add_argument("--timing_queries_csv", default=None,
+                        help="Fixed MSRVTT query CSV to measure against every --val_csv gallery.")
     parser.add_argument("--save_jsons", action="store_true", help="Save predictions in timing mode.")
     parser.add_argument("--save_jsons_path", default="eval_results.json")
 
@@ -135,6 +137,9 @@ def get_args(description='NarVid on Retrieval Task'):
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
     if args.timing_log and (not args.do_eval or args.do_train):
         raise ValueError("--timing_log requires evaluation only, not training.")
+    if args.timing_queries_csv and (
+            not args.timing_log or args.datatype != "msrvtt" or args.timing_max_queries is not None):
+        raise ValueError("--timing_queries_csv requires MSRVTT --timing_log, without --timing_max_queries.")
     if args.timing_warmup < 0 or (args.timing_max_queries is not None and args.timing_max_queries < 1):
         raise ValueError("Invalid timing warmup/query count.")
     if args.aug_json_path and not args.timing_log:
@@ -719,4 +724,4 @@ def main():
 
 if __name__ == "__main__":
     from preprocess.query_generator.timing_utils import run_quiet_cli
-    run_quiet_cli(main, only_with_timing_flag=True)
+    run_quiet_cli(main, only_with_timing_flag=True, live_output=True)
