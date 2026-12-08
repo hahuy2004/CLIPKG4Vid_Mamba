@@ -143,6 +143,10 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
                         help='Bật cờ này để xuất kết quả dự đoán ra file JSON')
     parser.add_argument('--save_jsons_path', type=str, default='eval_results.json',
                         help='Đường dẫn/tên file JSON lưu kết quả (tùy chọn)')
+    parser.add_argument('--save_ranks', action='store_true',
+                        help='Export paired MSRVTT query IDs and ground-truth ranks without timing.')
+    parser.add_argument('--save_ranks_path', type=str, default='retrieval_ranks.json',
+                        help='Rank JSON path; relative paths are placed inside --output_dir.')
     parser.add_argument('--timing_log', type=str, default=None,
                         help='Opt-in per-original-query Retrieval & Fusion latency TXT; single-process eval only.')
     parser.add_argument('--timing_warmup', type=int, default=3)
@@ -164,6 +168,9 @@ def get_args(description='CLIPKG4Vid on Retrieval Task'):
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
     if args.timing_log and (not args.do_eval or args.do_train):
         raise ValueError("--timing_log requires evaluation only, not training.")
+    if args.save_ranks and (
+            not args.do_eval or args.do_train or args.datatype != "msrvtt" or args.timing_log):
+        raise ValueError("--save_ranks requires MSRVTT evaluation only, without --timing_log.")
     if args.timing_queries_csv and (
             not args.timing_log or args.datatype != "msrvtt" or args.timing_max_queries is not None):
         raise ValueError("--timing_queries_csv requires MSRVTT --timing_log, without --timing_max_queries.")
@@ -1102,8 +1109,11 @@ def eval_epoch_for_fqs(args, model, test_dataloader, device, n_gpu):
     # Skip z-score normalization when rank/vote-based aggregators are used,
     # because their score scales are intentionally not raw logits.
     skip_normalization = True if args.aggregation_strategy in [1, 3] else False
-    R1, R5, _ = get_score(TV_sim_agg, TN_sim_agg, multi_sentence_, cut_off_points_, skip_norm=skip_normalization)
-    agg_2d_sim_matrix = TV_sim_agg + TN_sim_agg
+    R1, R5, evaluated_scores = get_score(
+        TV_sim_agg, TN_sim_agg, multi_sentence_, cut_off_points_, skip_norm=skip_normalization,
+    )
+    agg_2d_sim_matrix = (evaluated_scores if getattr(args, "save_ranks", False)
+                         else TV_sim_agg + TN_sim_agg)
     return R1, R5, raw_2d_sim_matrix, agg_2d_sim_matrix
 
 def get_score(TV_sim_matrix, TN_sim_matrix, multi_sentence_, cut_off_points_, skip_norm=False):
@@ -1286,6 +1296,9 @@ def save_augmented_retrieval(raw_sim_matrix, dataset, aug_json_path, save_path="
 def main():
     global logger
     args = get_args()
+    if args.save_ranks:
+        from retrieval_rank_export import validate_rank_export
+        validate_rank_export(args)
     args = set_seed_logger(args)
     device, n_gpu = init_device(args, args.local_rank)
 
@@ -1438,6 +1451,7 @@ def main():
             if args.aug_json_path is not None:
                 logger.info("Starting Enriched Evaluation (FQS)...")
                 R1, R5, raw_sim_matrix, agg_sim_matrix = eval_epoch_for_fqs(args, model, test_dataloader, device, n_gpu)
+                rank_scores = agg_sim_matrix
                 if args.save_jsons:
                     save_augmented_retrieval(
                         raw_sim_matrix=raw_sim_matrix,
@@ -1450,12 +1464,29 @@ def main():
             else:
                 logger.info("Starting Baseline Evaluation...")
                 R1, R5, sim_matrix = eval_epoch(args, model, test_dataloader, device, n_gpu)
+                rank_scores = sim_matrix
                 if args.save_jsons:
                     save_baseline_retrieval(
                         sim_matrix=sim_matrix,
                         dataset=test_dataloader.dataset,
                         save_path=save_path,
                         top_k=5,
+                    )
+            if args.save_ranks:
+                from retrieval_rank_export import export_retrieval_ranks
+                rank_path, rank_report = export_retrieval_ranks(
+                    args, test_dataloader.dataset, rank_scores, R1, R5,
+                )
+                logger.info("Paired-analysis ranks saved: %s (%d original queries)",
+                            rank_path, len(rank_report["queries"]))
+                logger.info("Exported-rank T2V R@1: %.4f; R@5: %.4f; R@10: %.4f",
+                            rank_report["metrics"]["R1"], rank_report["metrics"]["R5"],
+                            rank_report["metrics"]["R10"])
+                if not rank_report["rank_metrics_match_reported"]:
+                    logger.warning(
+                        "Rank JSON metrics differ from legacy eval metrics. "
+                        "Inspect tied scores (%d queries); exported ranks use stable gallery-order ties.",
+                        rank_report["queries_with_gt_score_ties"],
                     )
 
 if __name__ == "__main__":
